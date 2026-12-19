@@ -46,5 +46,6 @@ async def main():
         if d["id"] not in seen:
             notify(f"🚨 IELTS Academic slot available\n📅 {d['date']}\n📍 {d['venue']}\n👉 {d['link']}")
     STATE.write_text(json.dumps([d["id"] for d in current]))
+    notify("✅ test message from my script")
 
 asyncio.run(main())
