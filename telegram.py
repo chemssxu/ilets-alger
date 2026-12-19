@@ -1,6 +1,7 @@
 import json, os, sys, time
 from pathlib import Path
 import requests
+from curl_cffi import requests as cr
 
 TOKEN = os.environ["TG_TOKEN"]
 CHAT_ID = os.environ["TG_CHAT_ID"]
@@ -16,8 +17,6 @@ HEADERS = {
     "Accept": "application/json",
     "Origin": "https://ieltsregistration.britishcouncil.org",
     "Referer": LINK,
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
 }
 
 def notify(text):
@@ -30,7 +29,7 @@ def notify(text):
 def fetch(fmt):
     payload = {"daysToNearestCdExam": 0, "daysToNearestPbExam": 0,
                "ieltsModule": 1, "examFormat": fmt, "districtIds": [3298]}
-    r = requests.post(API, json=payload, headers=HEADERS, timeout=30)
+    r = cr.post(API, json=payload, headers=HEADERS, impersonate="chrome", timeout=30)
     r.raise_for_status()
     return r.json()
 
@@ -40,6 +39,8 @@ def describe(item):
 
 def check():
     state = json.loads(STATE.read_text()) if STATE.exists() else {}
+    if not isinstance(state, dict):
+        state = {}
     seen = set(state.get("seen", []))
     was_failing = state.get("failing", False)
 
