@@ -91,5 +91,78 @@ def check(state):
     for key, (name, it) in current.items():
         if key not in seen:
             notify(f"🚨 IELTS slot available in Algiers ({name})\n\n{describe(it)}\n\n👉 {LINK}")
+    if errors and not was_failing:
+        notify("⚠️ IELTS bot can't read the site:\n" + "\n".join(errors))
 
-    if errors
+    state["seen"] = sorted((seen | set(current)) if errors else set(current))
+    state["failing"] = bool(errors)
+    state["last_run"] = utcnow().isoformat()
+    state["slots"] = len(current)
+    if errors:
+        state["last_error"] = "; ".join(errors)[:300]
+    else:
+        state["last_ok"] = state["last_run"]
+        state["last_error"] = ""
+    print("ok" if not errors else f"errors: {errors}", "| open slots:", len(current))
+
+# ---------- Telegram commands ----------
+def status_text(state):
+    if state.get("failing"):
+        return ("⚠️ Bot is running but can't read the British Council site\n"
+                f"🕒 Last successful check: {fmt_time(state.get('last_ok'))} ({ago(state.get('last_ok'))})\n"
+                f"❌ Error: {state.get('last_error', '')}")
+    return ("✅ Bot is working\n"
+            f"🕒 Last check: {fmt_time(state.get('last_run'))} ({ago(state.get('last_run'))})\n"
+            f"🎯 Open slots in Algiers: {state.get('slots', 0)}\n"
+            "🔁 Checks run about every 5 minutes")
+
+def handle_commands(state):
+    first_time = "offset" not in state
+    try:
+        r = requests.get(
+            f"https://api.telegram.org/bot{TOKEN}/getUpdates",
+            params={"offset": state.get("offset", 0), "timeout": 0}, timeout=20,
+        ).json()
+    except Exception as e:
+        print("getUpdates failed:", e)
+        return
+    for u in r.get("result", []):
+        state["offset"] = u["update_id"] + 1
+        if first_time:
+            continue
+        msg = u.get("message") or {}
+        if str(msg.get("chat", {}).get("id")) != str(CHAT_ID):
+            continue
+        parts = (msg.get("text") or "").strip().lower().split()
+        if not parts:
+            continue
+        cmd = parts[0].split("@")[0]
+        if cmd in ("/status", "/ping", "/last"):
+            notify(status_text(state))
+        elif cmd in ("/help", "/start"):
+            notify(HELP)
+    state.setdefault("offset", 0)
+
+# ---------- run ----------
+def run_once():
+    state = load_state()
+    check(state)
+    handle_commands(state)
+    STATE.write_text(json.dumps(state))
+
+if __name__ == "__main__":
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    if arg == "test":
+        notify("✅ test message from my IELTS bot")
+    elif arg == "setup":
+        requests.post(f"https://api.telegram.org/bot{TOKEN}/setMyCommands", json={"commands": [
+            {"command": "status", "description": "Is the bot working? Last check time"},
+            {"command": "help", "description": "Show commands"}]}, timeout=20)
+        print("commands set")
+    elif arg == "loop":
+        while True:
+            run_once()
+            time.sleep(300)
+    else:
+        run_once()
+    
