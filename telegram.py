@@ -6,10 +6,12 @@ from curl_cffi import requests as cr
 
 TOKEN = os.environ["TG_TOKEN"]
 CHAT_ID = os.environ["TG_CHAT_ID"]
+CHANNEL_ID = os.environ.get("TG_CHANNEL_ID", "")
 
 API = ("https://ieltsregistration.britishcouncil.org/modernisation/api/"
        "district-exams/PF~IELTS?lang=en-GB")
 LINK = "https://ieltsregistration.britishcouncil.org/ors/find-test"
+CHANNEL_LINK = "https://t.me/YOUR_CHANNEL_USERNAME"
 STATE = Path("seen.json")
 FORMATS = {2: "Computer", 1: "Paper"}
 ALG = timezone(timedelta(hours=1))   # Algeria is UTC+1 all year
@@ -22,10 +24,13 @@ HEADERS = {
     "Referer": LINK,
 }
 
-HELP = ("Commands:\n"
-        "/status - is the bot working and when was the last check\n"
-        "/help - this message\n\n"
-        "Replies can take a few minutes.")
+WELCOME = ("👋 Welcome! This bot watches IELTS Academic test dates in Algiers "
+           "(British Council Algeria).\n\n"
+           f"📢 Join the channel to get the alerts: {CHANNEL_LINK}\n\n"
+           "Commands:\n"
+           "/status - is the bot working and when was the last check\n\n"
+           "Unofficial bot, not affiliated with the British Council. "
+           "Replies can take a few minutes.")
 
 # ---------- helpers ----------
 def utcnow():
@@ -46,12 +51,17 @@ def ago(iso):
         return f"{mins} min ago"
     return f"{mins // 60} h {mins % 60} min ago"
 
-def notify(text):
+def notify(text, chat=None):
     requests.post(
         f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-        data={"chat_id": CHAT_ID, "text": text[:3500], "disable_web_page_preview": True},
+        data={"chat_id": chat or CHAT_ID, "text": text[:3500], "disable_web_page_preview": True},
         timeout=20,
     )
+
+def broadcast(text):
+    notify(text)                       # to you
+    if CHANNEL_ID:
+        notify(text, CHANNEL_ID)       # to the public channel
 
 def load_state():
     try:
@@ -124,7 +134,7 @@ def check(state):
 
     for key, (name, it) in current.items():
         if key not in seen:
-            notify(f"🚨 IELTS Academic slot in Algiers ({name})\n\n{describe(it)}\n\n👉 {LINK}")
+            broadcast(f"🚨 IELTS Academic slot in Algiers ({name})\n\n{describe(it)}\n\n👉 {LINK}")
 
     if errors and not was_failing:
         notify("⚠️ IELTS bot can't read the site:\n" + "\n".join(errors))
@@ -166,16 +176,17 @@ def handle_commands(state):
         if first_time:
             continue
         msg = u.get("message") or {}
-        if str(msg.get("chat", {}).get("id")) != str(CHAT_ID):
+        chat = msg.get("chat", {})
+        if chat.get("type") != "private":
             continue
         parts = (msg.get("text") or "").strip().lower().split()
         if not parts:
             continue
         cmd = parts[0].split("@")[0]
         if cmd in ("/status", "/ping", "/last"):
-            notify(status_text(state))
-        elif cmd in ("/help", "/start"):
-            notify(HELP)
+            notify(status_text(state), chat["id"])
+        elif cmd in ("/start", "/help"):
+            notify(WELCOME, chat["id"])
     state.setdefault("offset", 0)
 
 # ---------- run ----------
@@ -192,7 +203,7 @@ if __name__ == "__main__":
     elif arg == "setup":
         requests.post(f"https://api.telegram.org/bot{TOKEN}/setMyCommands", json={"commands": [
             {"command": "status", "description": "Is the bot working? Last check time"},
-            {"command": "help", "description": "Show commands"}]}, timeout=20)
+            {"command": "start", "description": "About this bot"}]}, timeout=20)
         print("commands set")
     elif arg == "loop":
         while True:
