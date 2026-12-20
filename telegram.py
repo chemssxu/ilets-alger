@@ -8,11 +8,12 @@ TOKEN = os.environ["TG_TOKEN"]
 CHAT_ID = os.environ["TG_CHAT_ID"]
 
 API = ("https://ieltsregistration.britishcouncil.org/modernisation/api/"
-       "districts/exams/PF~IELTS/exam-dates?lang=en-GB")
+       "district-exams/PF~IELTS?lang=en-GB")
 LINK = "https://ieltsregistration.britishcouncil.org/ors/find-test"
 STATE = Path("seen.json")
 FORMATS = {2: "Computer", 1: "Paper"}
 ALG = timezone(timedelta(hours=1))   # Algeria is UTC+1 all year
+PAGE_SIZE = 15
 
 HEADERS = {
     "Content-Type": "application/json",
@@ -24,7 +25,7 @@ HEADERS = {
 HELP = ("Commands:\n"
         "/status - is the bot working and when was the last check\n"
         "/help - this message\n\n"
-        "Replies can take up to about 2 minutes.")
+        "Replies can take a few minutes.")
 
 # ---------- helpers ----------
 def utcnow():
@@ -61,16 +62,50 @@ def load_state():
 
 # ---------- British Council check ----------
 def fetch(fmt):
-    payload = {"daysToNearestCdExam": 0, "daysToNearestPbExam": 0,
-               "ieltsModule": 1, "examFormat": fmt, "districtIds": [3298]}
-    r = cr.post(API, json=payload, headers=HEADERS, impersonate="chrome", timeout=30)
-    r.raise_for_status()
-    return r.json()
+    results, page = [], 1
+    while page <= 5:
+        payload = {
+            "daysToNearestCdExam": 0,
+            "daysToNearestPbExam": 0,
+            "districtIds": [3298],
+            "examFormat": fmt,
+            "ieltsModule": 1,
+            "pagination": {"page": page, "pageSize": PAGE_SIZE},
+            "sorting": [{"sortField": "examDate", "sortDir": 1},
+                        {"sortField": "startTime", "sortDir": 1}],
+        }
+        r = cr.post(API, json=payload, headers=HEADERS, impersonate="chrome", timeout=30)
+        r.raise_for_status()
+        data = r.json()
+        batch = data.get("results", []) if isinstance(data, dict) else []
+        results += batch
+        if len(batch) < PAGE_SIZE:
+            break
+        page += 1
+    return results
 
-def describe(item):
-    if isinstance(item, dict):
-        return json.dumps(item, ensure_ascii=False, indent=1)[:1500]
-    return str(item)[:1500]
+def describe(it):
+    try:
+        d = datetime.strptime(str(it["examDate"])[:10], "%Y-%m-%d").strftime("%a %d %b %Y")
+    except Exception:
+        d = str(it.get("examDate", "?"))
+    lines = [
+        f"📅 {d}",
+        f"🕒 {str(it.get('startTime', ''))[:5]} - {str(it.get('endTime', ''))[:5]}",
+        f"📍 {it.get('venueName', '?')}",
+    ]
+    addr = " ".join(str(it.get("venueStreetAddress1") or "").split())
+    if addr:
+        lines.append(f"🏠 {addr}")
+    try:
+        lines.append(f"💰 {int(float(it['fee'])):,} {it.get('currencyCode', 'DZD')}")
+    except Exception:
+        pass
+    if it.get("lastSeats"):
+        lines.append("⚠️ Last seats!")
+    if it.get("venueMapsUrl"):
+        lines.append(f"🗺 {it['venueMapsUrl']}")
+    return "\n".join(lines)
 
 def check(state):
     seen = set(state.get("seen", []))
@@ -83,14 +118,14 @@ def check(state):
         except Exception as e:
             errors.append(f"{name}: {e}")
             continue
-        if not isinstance(items, list):
-            items = [items] if items else []
         for it in items:
-            current[f"{fmt}|{json.dumps(it, sort_keys=True)}"] = (name, it)
+            ident = it.get("plannedExamId") or json.dumps(it, sort_keys=True)
+            current[f"{fmt}|{ident}"] = (name, it)
 
     for key, (name, it) in current.items():
         if key not in seen:
-            notify(f"🚨 IELTS slot available in Algiers ({name})\n\n{describe(it)}\n\n👉 {LINK}")
+            notify(f"🚨 IELTS Academic slot in Algiers ({name})\n\n{describe(it)}\n\n👉 {LINK}")
+
     if errors and not was_failing:
         notify("⚠️ IELTS bot can't read the site:\n" + "\n".join(errors))
 
@@ -114,7 +149,7 @@ def status_text(state):
     return ("✅ Bot is working\n"
             f"🕒 Last check: {fmt_time(state.get('last_run'))} ({ago(state.get('last_run'))})\n"
             f"🎯 Open slots in Algiers: {state.get('slots', 0)}\n"
-            "🔁 Checks run about every 2 minutes")
+            "🔁 Checks run every few minutes")
 
 def handle_commands(state):
     first_time = "offset" not in state
@@ -165,4 +200,3 @@ if __name__ == "__main__":
             time.sleep(300)
     else:
         run_once()
-    
