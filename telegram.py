@@ -24,7 +24,7 @@ HEADERS = {
 HELP = ("Commands:\n"
         "/status - is the bot working and when was the last check\n"
         "/help - this message\n\n"
-        "Replies can take up to about 5 minutes.")
+        "Replies can take up to about 2 minutes.")
 
 # ---------- helpers ----------
 def utcnow():
@@ -114,7 +114,7 @@ def status_text(state):
     return ("✅ Bot is working\n"
             f"🕒 Last check: {fmt_time(state.get('last_run'))} ({ago(state.get('last_run'))})\n"
             f"🎯 Open slots in Algiers: {state.get('slots', 0)}\n"
-            "🔁 Checks run about every 5 minutes")
+            "🔁 Checks run about every 2 minutes")
 
 def handle_commands(state):
     first_time = "offset" not in state
