@@ -11,7 +11,7 @@ CHANNEL_ID = os.environ.get("TG_CHANNEL_ID", "")
 API = ("https://ieltsregistration.britishcouncil.org/modernisation/api/"
        "district-exams/PF~IELTS?lang=en-GB")
 LINK = "https://ieltsregistration.britishcouncil.org/ors/find-test"
-CHANNEL_LINK = "https://t.me/YOUR_CHANNEL_USERNAME"
+CHANNEL_LINK = "https://t.me/IeltsALG"
 STATE = Path("seen.json")
 FORMATS = {2: "Computer", 1: "Paper"}
 ALG = timezone(timedelta(hours=1))   # Algeria is UTC+1 all year
