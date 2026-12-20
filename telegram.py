@@ -11,7 +11,7 @@ CHANNEL_ID = os.environ.get("TG_CHANNEL_ID", "")
 API = ("https://ieltsregistration.britishcouncil.org/modernisation/api/"
        "district-exams/PF~IELTS?lang=en-GB")
 LINK = "https://ieltsregistration.britishcouncil.org/ors/find-test"
-CHANNEL_LINK = "https://t.me/IeltsALG"
+BOOK_URL = LINK   # later: replace with a direct per-session link if we find one
 STATE = Path("seen.json")
 # format id -> (English, French, Arabic)
 FORMATS = {2: ("Computer", "Ordinateur", "الحاسوب"),
@@ -30,39 +30,20 @@ HEADERS = {
     "Referer": LINK,
 }
 
-BUTTON = {"inline_keyboard": [[{"text": "🔗 Book now · Réserver · احجز الآن", "url": LINK}]]}
+BUTTON = {"inline_keyboard": [[{"text": "🔗 Book now · Réserver · احجز الآن", "url": BOOK_URL}]]}
 
 GONE = ("❌ No longer available\n"
         "❌ Plus disponible\n"
         "❌ لم يعد متاحاً")
 
-WELCOME = ("👋 Welcome! This bot watches IELTS Academic test dates in Algiers (British Council Algeria).\n"
-           "👋 Bienvenue ! Ce bot surveille les dates du test IELTS Academic à Alger (British Council Algérie).\n"
-           "👋 مرحباً! هذا البوت يراقب مواعيد اختبار IELTS Academic في الجزائر العاصمة (المجلس الثقافي البريطاني).\n\n"
-           f"📢 {CHANNEL_LINK}\n\n"
-           "/status - bot status · état du bot · حالة البوت\n\n"
-           "Unofficial bot, not affiliated with the British Council. Replies can take a few minutes.\n"
-           "Bot non officiel, sans lien avec le British Council. Les réponses peuvent prendre quelques minutes.\n"
-           "بوت غير رسمي وغير تابع للمجلس الثقافي البريطاني. قد تستغرق الردود بضع دقائق.")
-
 # ---------- helpers ----------
 def utcnow():
-    return datetime.now(timezone.utc)
+    return datetime.now(timezone.utc).replace(microsecond=0)
 
 def fmt_time(iso):
     if not iso:
         return "never"
-    return datetime.fromisoformat(iso).astimezone(ALG).strftime("%a %d %b, %H:%M")
-
-def ago(iso):
-    if not iso:
-        return ""
-    mins = int((utcnow() - datetime.fromisoformat(iso)).total_seconds() // 60)
-    if mins < 1:
-        return "just now"
-    if mins < 60:
-        return f"{mins} min ago"
-    return f"{mins // 60} h {mins % 60} min ago"
+    return datetime.fromisoformat(iso).astimezone(ALG).strftime("%d %b, %H:%M")
 
 def send(text, chat=None, button=False):
     """Send a message. Returns the message id, or None if it failed."""
@@ -82,6 +63,18 @@ def send(text, chat=None, button=False):
 def notify(text, chat=None):
     return send(text, chat)
 
+def edit_message(chat, mid, text, markup=None):
+    body = {"chat_id": chat, "message_id": mid, "text": text[:3500],
+            "disable_web_page_preview": True}
+    if markup is not None:
+        body["reply_markup"] = markup
+    try:
+        return requests.post(f"https://api.telegram.org/bot{TOKEN}/editMessageText",
+                             json=body, timeout=20).json()
+    except Exception as e:
+        print("edit failed:", e)
+        return {}
+
 def broadcast(text):
     """Send an alert (with Book now button) to you and the channel."""
     msgs = []
@@ -96,16 +89,7 @@ def mark_gone(alert):
     """Edit old alert messages to say the slot is gone and remove the button."""
     text = GONE + "\n\n" + alert.get("details", "")
     for chat, mid in alert.get("msgs", []):
-        try:
-            requests.post(
-                f"https://api.telegram.org/bot{TOKEN}/editMessageText",
-                json={"chat_id": chat, "message_id": mid, "text": text[:3500],
-                      "disable_web_page_preview": True,
-                      "reply_markup": {"inline_keyboard": []}},
-                timeout=20,
-            )
-        except Exception as e:
-            print("edit failed:", e)
+        edit_message(chat, mid, text, {"inline_keyboard": []})
 
 def load_state():
     try:
@@ -163,11 +147,23 @@ def describe(it):
         lines.append(f"🗺 {it['venueMapsUrl']}")
     return "\n".join(lines)
 
-def alert_text(fmt_name, details):
-    return (f"🚨 NEW IELTS Academic slot – Algiers ({fmt_name[0]})\n"
-            f"🚨 NOUVELLE place IELTS Academic – Alger ({fmt_name[1]})\n"
-            f"🚨 موعد جديد IELTS Academic – الجزائر ({fmt_name[2]})\n\n"
+def alert_text(fmt, details):
+    n = FORMATS[fmt]
+    return (f"🚨 NEW IELTS Academic slot – Algiers ({n[0]})\n"
+            f"🚨 NOUVELLE place IELTS Academic – Alger ({n[1]})\n"
+            f"🚨 موعد جديد IELTS Academic – الجزائر ({n[2]})\n\n"
             f"{details}")
+
+def compact(fmt, it):
+    """Small version of a session, saved in seen.json for the /slots command."""
+    return {"date": str(it.get("examDate", ""))[:10],
+            "start": str(it.get("startTime", ""))[:5],
+            "end": str(it.get("endTime", ""))[:5],
+            "venue": it.get("venueName", "?"),
+            "fee": it.get("fee"),
+            "cur": it.get("currencyCode", "DZD"),
+            "last": bool(it.get("lastSeats")),
+            "fmt": fmt}
 
 def check(state):
     seen = set(state.get("seen", []))
@@ -175,24 +171,24 @@ def check(state):
     was_failing = state.get("failing", False)
 
     current, errors = {}, []
-    for fmt, name in FORMATS.items():
+    for fmt in FORMATS:
         try:
             items = fetch(fmt)
         except Exception as e:
-            errors.append(f"{name[0]}: {e}")
+            errors.append(f"{FORMATS[fmt][0]}: {e}")
             continue
         for it in items:
             ident = it.get("plannedExamId") or json.dumps(it, sort_keys=True)
-            current[f"{fmt}|{ident}"] = (name, it)
+            current[f"{fmt}|{ident}"] = (fmt, it)
 
     # new slots -> alert
-    for key, (name, it) in current.items():
+    for key, (fmt, it) in current.items():
         if key not in seen:
             details = describe(it)
-            msgs = broadcast(alert_text(name, details))
+            msgs = broadcast(alert_text(fmt, details))
             alerts[key] = {"details": details, "msgs": msgs}
 
-    # slots that disappeared -> edit the old alert (only if the check was complete)
+    # slots that disappeared -> edit the old alert (only when the check was complete)
     if not errors:
         for key in list(alerts):
             if key not in current:
@@ -205,61 +201,49 @@ def check(state):
     state["alerts"] = alerts
     state["failing"] = bool(errors)
     state["last_run"] = utcnow().isoformat()
-    state["slots"] = len(current)
     if errors:
         state["last_error"] = "; ".join(errors)[:300]
     else:
         state["last_ok"] = state["last_run"]
         state["last_error"] = ""
+        state["slots"] = len(current)
+        state["open"] = sorted((compact(f, i) for f, i in current.values()),
+                               key=lambda o: (o["date"], o["start"]))
     print("ok" if not errors else f"errors: {errors}", "| open slots:", len(current))
 
-# ---------- Telegram commands ----------
-def status_text(state):
+# ---------- self-updating status message in the channel ----------
+def channel_status_text(state):
+    when = fmt_time(state.get("last_run"))
     if state.get("failing"):
-        return ("⚠️ Bot is running but can't read the British Council site\n"
-                "⚠️ Le bot fonctionne mais ne peut pas lire le site du British Council\n"
-                "⚠️ البوت يعمل لكنه لا يستطيع قراءة موقع المجلس الثقافي البريطاني\n\n"
-                f"🕒 Last successful check: {fmt_time(state.get('last_ok'))} ({ago(state.get('last_ok'))})\n"
-                f"❌ {state.get('last_error', '')}")
-    return ("✅ Bot is working\n"
-            "✅ Le bot fonctionne\n"
-            "✅ البوت يعمل\n\n"
-            f"🕒 Last check / Dernière vérification / آخر فحص: {fmt_time(state.get('last_run'))} ({ago(state.get('last_run'))})\n"
-            f"🎯 Open slots / Places ouvertes / مواعيد متاحة: {state.get('slots', 0)}")
+        return ("⚠️ Temporarily unable to read the British Council site\n"
+                "⚠️ Lecture du site du British Council momentanément impossible\n"
+                "⚠️ تعذّرت قراءة موقع المجلس الثقافي البريطاني مؤقتاً\n\n"
+                f"🕒 {when}")
+    return ("🟢 Bot is working · Le bot fonctionne · البوت يعمل\n"
+            f"🕒 Last check · Dernière vérification · آخر فحص: {when} (Algiers)\n"
+            f"🎯 Open slots · Places ouvertes · مواعيد متاحة: {state.get('slots', 0)}")
 
-def handle_commands(state):
-    first_time = "offset" not in state
-    try:
-        r = requests.get(
-            f"https://api.telegram.org/bot{TOKEN}/getUpdates",
-            params={"offset": state.get("offset", 0), "timeout": 0}, timeout=20,
-        ).json()
-    except Exception as e:
-        print("getUpdates failed:", e)
+def update_channel_status(state):
+    if not CHANNEL_ID:
         return
-    for u in r.get("result", []):
-        state["offset"] = u["update_id"] + 1
-        if first_time:
-            continue
-        msg = u.get("message") or {}
-        chat = msg.get("chat", {})
-        if chat.get("type") != "private":
-            continue
-        parts = (msg.get("text") or "").strip().lower().split()
-        if not parts:
-            continue
-        cmd = parts[0].split("@")[0]
-        if cmd in ("/status", "/ping", "/last"):
-            notify(status_text(state), chat["id"])
-        elif cmd in ("/start", "/help"):
-            notify(WELCOME, chat["id"])
-    state.setdefault("offset", 0)
+    text = channel_status_text(state)
+    mid = state.get("status_msg")
+    if mid:
+        r = edit_message(CHANNEL_ID, mid, text)
+        desc = str(r.get("description", "")).lower()
+        if r.get("ok") or "not modified" in desc:
+            return
+        if not (r and ("not found" in desc or "can't be edited" in desc or "invalid" in desc)):
+            return          # temporary problem: try again next run
+    new = send(text, CHANNEL_ID)
+    if new:
+        state["status_msg"] = new
 
 # ---------- run ----------
 def run_once():
     state = load_state()
     check(state)
-    handle_commands(state)
+    update_channel_status(state)
     STATE.write_text(json.dumps(state))
 
 if __name__ == "__main__":
@@ -267,12 +251,13 @@ if __name__ == "__main__":
     if arg == "test":
         notify("✅ test message from my IELTS bot")
     elif arg == "demo":
-        # sends a sample alert to YOUR chat only, then marks it as gone after 8 seconds
+        # sends a sample alert to YOUR private chat only, then marks it as gone after 8 seconds
         sample = {"examDate": "2027-01-16T00:00:00", "startTime": "17:00:00", "endTime": "19:45:00",
-                  "venueName": "Jardy Hotel CB", "venueStreetAddress1": "Route Nationale n°05 Bab Ezzouar, Algiers",
+                  "venueName": "Jardy Hotel CB",
+                  "venueStreetAddress1": "Route Nationale n°05 Bab Ezzouar, Algiers",
                   "fee": 40000.0, "currencyCode": "DZD", "lastSeats": True}
         details = describe(sample)
-        mid = send(alert_text(FORMATS[2], details), CHAT_ID, button=True)
+        mid = send(alert_text(2, details), CHAT_ID, button=True)
         print("sample alert sent, message id:", mid)
         time.sleep(8)
         if mid:
@@ -281,6 +266,7 @@ if __name__ == "__main__":
     elif arg == "setup":
         requests.post(f"https://api.telegram.org/bot{TOKEN}/setMyCommands", json={"commands": [
             {"command": "status", "description": "Bot status / État / حالة البوت"},
+            {"command": "slots", "description": "Open slots / Places / المواعيد المتاحة"},
             {"command": "start", "description": "About this bot / À propos / حول البوت"}]}, timeout=20)
         print("commands set")
     elif arg == "loop":
