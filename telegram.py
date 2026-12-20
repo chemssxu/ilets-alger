@@ -8,8 +8,9 @@ TOKEN = os.environ["TG_TOKEN"]
 CHAT_ID = os.environ["TG_CHAT_ID"]
 CHANNEL_ID = os.environ.get("TG_CHANNEL_ID", "")
 
-API = ("https://ieltsregistration.britishcouncil.org/modernisation/api/"
-       "district-exams/PF~IELTS?lang=en-GB")
+BASE = "https://ieltsregistration.britishcouncil.org/modernisation/api/"
+API = BASE + "district-exams/PF~IELTS?lang=en-GB"                      # sessions (venue, time, fee)
+DATES_API = BASE + "districts/exams/PF~IELTS/exam-dates?lang=en-GB"    # the site's date list
 LINK = "https://ieltsregistration.britishcouncil.org/ors/find-test"
 BOOK_URL = LINK   # later: replace with a direct per-session link if we find one
 STATE = Path("seen.json")
@@ -18,6 +19,7 @@ FORMATS = {2: ("Computer", "Ordinateur", "الحاسوب"),
            1: ("Paper", "Papier", "الورقي")}
 ALG = timezone(timedelta(hours=1))   # Algeria is UTC+1 all year
 PAGE_SIZE = 15
+STALE_AFTER = 3   # failed checks in a row before a format's old slots are dropped
 
 WD_EN = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 WD_FR = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
@@ -98,8 +100,24 @@ def load_state():
     except Exception:
         return {}
 
-# ---------- British Council check ----------
-def fetch(fmt):
+# ---------- British Council ----------
+def date_key(x):
+    if isinstance(x, dict):
+        x = x.get("examDate") or x.get("date") or ""
+    return str(x)[:10]
+
+def fetch_dates(fmt):
+    """The site's own date list. Empty list = the site shows 'No test dates found'."""
+    payload = {"daysToNearestCdExam": 0, "daysToNearestPbExam": 0,
+               "ieltsModule": 1, "examFormat": fmt, "districtIds": [3298]}
+    r = cr.post(DATES_API, json=payload, headers=HEADERS, impersonate="chrome", timeout=30)
+    r.raise_for_status()
+    data = r.json()
+    if not isinstance(data, list):
+        raise ValueError(f"unexpected exam-dates response: {str(data)[:100]}")
+    return {date_key(x) for x in data} - {""}
+
+def fetch_sessions(fmt):
     results, page = [], 1
     while page <= 5:
         payload = {
@@ -121,6 +139,23 @@ def fetch(fmt):
             break
         page += 1
     return results
+
+def get_format(fmt, probe=False):
+    """Returns (sessions, hidden).
+    If the site's date list is empty, sessions is [] (the site shows nothing).
+    hidden = sessions the API still lists in that case (only looked up when probe=True)."""
+    if not fetch_dates(fmt):
+        hidden = []
+        if probe:
+            try:
+                hidden = fetch_sessions(fmt)
+            except Exception:
+                hidden = []
+        return [], hidden
+    return fetch_sessions(fmt), []
+
+def ident(it):
+    return str(it.get("plannedExamId") or json.dumps(it, sort_keys=True))
 
 def describe(it):
     try:
@@ -168,48 +203,97 @@ def compact(fmt, it):
 def check(state):
     seen = set(state.get("seen", []))
     alerts = state.get("alerts", {})
-    was_failing = state.get("failing", False)
+    had_errors = state.get("had_errors", state.get("failing", False))
+    state["n"] = state.get("n", 0) + 1
+    probe = state["n"] % 5 == 0          # every 5th check, look for 'hidden' sessions
 
-    current, errors = {}, []
+    # 1) read each format separately
+    current, errors, failed, hidden = {}, [], set(), []
     for fmt in FORMATS:
         try:
-            items = fetch(fmt)
+            sessions, hid = get_format(fmt, probe)
         except Exception as e:
             errors.append(f"{FORMATS[fmt][0]}: {e}")
+            failed.add(fmt)
             continue
-        for it in items:
-            ident = it.get("plannedExamId") or json.dumps(it, sort_keys=True)
-            current[f"{fmt}|{ident}"] = (fmt, it)
+        for it in sessions:
+            current[f"{fmt}|{ident(it)}"] = (fmt, it)
+        for it in hid:
+            hidden.append(f"{str(it.get('examDate', ''))[:10]} {str(it.get('startTime', ''))[:5]} "
+                          f"{it.get('venueName', '?')} ({FORMATS[fmt][0]})")
 
-    # new slots -> alert
-    for key, (fmt, it) in current.items():
-        if key not in seen:
-            details = describe(it)
-            msgs = broadcast(alert_text(fmt, details))
-            alerts[key] = {"details": details, "msgs": msgs}
+    # 2) double check: a new slot must still be there ~3 seconds later
+    new = [k for k in current if k not in seen]
+    if new:
+        time.sleep(3)
+        for fmt in {current[k][0] for k in new}:
+            try:
+                again = {f"{fmt}|{ident(it)}" for it in get_format(fmt)[0]}
+            except Exception:
+                again = set()
+            for k in [k for k in new if current[k][0] == fmt and k not in again]:
+                del current[k]            # not confirmed: no alert now, retried next check
+        new = [k for k in new if k in current]
 
-    # slots that disappeared -> edit the old alert (only when the check was complete)
-    if not errors:
-        for key in list(alerts):
-            if key not in current:
-                mark_gone(alerts.pop(key))
+    # 3) alerts for confirmed new slots
+    for key in new:
+        fmt, it = current[key]
+        details = describe(it)
+        alerts[key] = {"details": details, "msgs": broadcast(alert_text(fmt, details))}
 
-    if errors and not was_failing:
+    # 4) slots that disappeared -> edit the old alert (only for formats that were read fine)
+    for key in list(alerts):
+        fmt = int(key.split("|", 1)[0])
+        if fmt not in failed and key not in current:
+            mark_gone(alerts.pop(key))
+
+    # 5) errors
+    if errors and not had_errors:
         notify("⚠️ IELTS bot can't read the site:\n" + "\n".join(errors))
 
-    state["seen"] = sorted((seen | set(current)) if errors else set(current))
+    # 6) save state (a failed format keeps its old data until STALE_AFTER failures)
+    kept = {k for k in seen if int(k.split("|", 1)[0]) in failed}
+    state["seen"] = sorted(kept | set(current))
     state["alerts"] = alerts
-    state["failing"] = bool(errors)
-    state["last_run"] = utcnow().isoformat()
+
+    open_by = state.get("open_by_fmt", {})
+    fails = state.get("fmt_fail", {})
+    for fmt in FORMATS:
+        k = str(fmt)
+        if fmt in failed:
+            fails[k] = fails.get(k, 0) + 1
+            if fails[k] >= STALE_AFTER:
+                open_by[k] = []
+        else:
+            fails[k] = 0
+            open_by[k] = [compact(f, i) for f, i in current.values() if f == fmt]
+    state["open_by_fmt"] = open_by
+    state["fmt_fail"] = fails
+    all_open = [o for lst in open_by.values() for o in lst]
+    state["open"] = sorted(all_open, key=lambda o: (o["date"], o["start"]))
+    state["slots"] = len(all_open)
+
+    now = utcnow().isoformat()
+    state["last_run"] = now
+    state["had_errors"] = bool(errors)
+    state["failing"] = len(failed) == len(FORMATS)    # True only if nothing can be read
     if errors:
         state["last_error"] = "; ".join(errors)[:300]
     else:
-        state["last_ok"] = state["last_run"]
+        state["last_ok"] = now
         state["last_error"] = ""
-        state["slots"] = len(current)
-        state["open"] = sorted((compact(f, i) for f, i in current.values()),
-                               key=lambda o: (o["date"], o["start"]))
-    print("ok" if not errors else f"errors: {errors}", "| open slots:", len(current))
+
+    # 7) private note if the API lists sessions that the site's date list hides
+    if probe:
+        hidden = sorted(set(hidden))
+        if hidden and hidden != state.get("hidden"):
+            notify("ℹ️ The booking API lists session(s) that the site's date list does not show, "
+                   "so I did NOT send an alert:\n" + "\n".join(hidden) +
+                   "\n\nPlease compare with the official site.")
+        state["hidden"] = hidden
+
+    print("ok" if not errors else f"errors: {errors}", "| open slots:", len(current),
+          "| new:", len(new))
 
 # ---------- self-updating status message in the channel ----------
 def channel_status_text(state):
