@@ -68,7 +68,9 @@ def fetch(fmt):
     return r.json()
 
 def describe(item):
-    return "\n".join(f"{k}: {v}" for k, v in item.items() if not isinstance(v, (dict, list)))
+    if isinstance(item, dict):
+        return json.dumps(item, ensure_ascii=False, indent=1)[:1500]
+    return str(item)[:1500]
 
 def check(state):
     seen = set(state.get("seen", []))
@@ -81,6 +83,8 @@ def check(state):
         except Exception as e:
             errors.append(f"{name}: {e}")
             continue
+               if isinstance(items, dict):
+            items = [items]
         for it in items:
             current[f"{fmt}|{json.dumps(it, sort_keys=True)}"] = (name, it)
 
